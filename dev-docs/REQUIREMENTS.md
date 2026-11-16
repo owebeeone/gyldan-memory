@@ -82,6 +82,14 @@ tested quickly, with no folder, no lock file and no other process.
   gyldan-generations, which says whether a size is allowed
   (`generations::SegmentSize`; GEN-102, GEN-103); this repository adds no
   limit of its own.
+  Individual allocations follow GEN-37's one advertised payload maximum for
+  the configured capacity and layout, accounting for headers, allocation
+  metadata and the worst supported alignment. It is the same maximum for
+  every supported alignment. An allocation above it raises `AllocationRefused`
+  with reason `too_large` without changing its allocation mark or creating
+  another segment. Automatic
+  creation of a larger segment is deferred; no additional numeric cap is set
+  by this repository.
 - **MEM-14.** A storage made before a `fork` is unusable in the child
   process. Every call there on the storage, on a handle of it or on a
   transaction of it is refused with gyldan-core's state error, whose named
@@ -199,8 +207,11 @@ source of UUIDs the forms that take none use. Both wait on open decision 1.
   with no effect on the other, each with its own UUID, the same through two
   storages over it.
 - A database made with a small segment size is grown past several heap
-  segments, with a value larger than one segment among what is written, and
-  everything is read back.
+  segments using multiple individually valid values, including a large value
+  whose engine allocations fit the configured capacity, and everything is
+  read back. An allocation above the GEN-37 maximum is refused by name with
+  its mark, used extents, roots and segment state unchanged and no extra
+  segment or file. A transaction may still span several configured segments.
 - A build of this repository's tests links nothing of gyldan-files,
   gyldan-catalog, gyldan-journal or gyldan-mapped.
 
@@ -216,6 +227,9 @@ undoing what is built first.
 
 - **Running on the plain store of gyldan-store.** It follows from named
   roots, which are deferred there.
+- **Automatically larger segments for oversized allocations.** The first
+  build uses generations' configured-capacity fit rule. Multi-segment
+  transactions remain supported when each individual allocation fits.
 - **Saving a database in memory to a journal file, and loading one.** It would
   need gyldan-journal and gyldan-files, and belongs in gyldan-shared if
   wanted.
