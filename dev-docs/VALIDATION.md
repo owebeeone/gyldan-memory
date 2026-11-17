@@ -4,9 +4,13 @@
 [Engine validation record](../../gyldan-engine/dev-docs/VALIDATION.md) contains
 the combined test matrix and GCI snapshot. The current
 [testing checkpoint](../../gyldan-engine/dev-docs/TESTING_CHECKPOINT.md) requires
-no power-off recovery rebuild. Its corrected local Release suite passes
-52/52 tests and all four source/install consumers; final platform results
-for the post-alpha transaction-policy correction are pending.
+no power-off recovery rebuild. Engine `091ffe24` and Memory `1f6d7da0` are pinned
+in committed-source snapshot `b5e310b9d812010c349d289ed70a9ecbe729143c32f72fb153467ca3e0d4d20c`.
+Actual CTest JUnit artifacts confirm **1,360 passed cases across 24 configurations
+and 13 profiles**, with zero failures, errors or skips. The common record lists
+compiler versions, report directories and the successful primary Pi retry after
+compiler temporary space was exhausted. macOS x86_64 uses Rosetta on Apple
+Silicon. Concurrent native-provider work is outside the pinned snapshot.
 
 Memory-specific focused tests pass on MSVC and WSL GCC:
 
