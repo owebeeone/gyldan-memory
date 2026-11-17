@@ -2,7 +2,11 @@
 
 17 November 2026. The common
 [Engine validation record](../../gyldan-engine/dev-docs/VALIDATION.md) contains
-the combined test matrix and GCI snapshot. Final platform results are pending.
+the combined test matrix and GCI snapshot. The current
+[testing checkpoint](../../gyldan-engine/dev-docs/TESTING_CHECKPOINT.md) requires
+no power-off recovery rebuild. Its corrected local Release suite passes
+52/52 tests and all four source/install consumers; final platform results
+for the post-alpha transaction-policy correction are pending.
 
 Memory-specific focused tests pass on MSVC and WSL GCC:
 
