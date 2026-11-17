@@ -7,8 +7,10 @@
 
 namespace gyldan::memory {
 struct SystemEntropy {
-    void fill(base::Uuid::Bytes& bytes) const {
-        if (::getentropy(bytes.data(), bytes.size()) != 0) { throw MemoryError(MemoryFault::entropy_unavailable); }
+    void fill(base::Uuid::Bytes &bytes) const {
+        if (::getentropy(bytes.data(), bytes.size()) != 0) {
+            throw MemoryError(MemoryFault::entropy_unavailable);
+        }
     }
 };
 
@@ -17,4 +19,4 @@ struct SystemProcessProbe {
         return ProcessTokenCodec::from_external(static_cast<std::uint64_t>(::getpid()));
     }
 };
-}
+} // namespace gyldan::memory
