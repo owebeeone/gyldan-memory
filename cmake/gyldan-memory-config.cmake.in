@@ -1,0 +1,5 @@
+@PACKAGE_INIT@
+include(CMakeFindDependencyMacro)
+find_dependency(gyldan-engine CONFIG)
+include("${CMAKE_CURRENT_LIST_DIR}/gyldan-memory-targets.cmake")
+check_required_components(gyldan-memory)

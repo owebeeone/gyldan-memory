@@ -1,7 +1,8 @@
 # gyldan-memory: requirements
 
-Status: 16 November 2026. Requirements, with proposed interfaces. A signature
-marked *proposed* is a starting point, not a decision.
+Status: 17 November 2026. Requirements and implemented public assembly interface. The accepted
+[Engine/Memory decisions](../../gyldan-engine/dev-docs/ENGINE_MEMORY_DECISIONS.md)
+include the superseding recorded-bootstrap numbering below.
 
 ## Purpose
 
@@ -42,13 +43,19 @@ tested quickly, with no folder, no lock file and no other process.
   through the engine's journal concept, so that the records and commit
   bodies a sequence of calls produces can be captured and replayed. What is
   captured begins with the making of the root handle and the creation of the
-  built-in concepts (ENG-80).
+  built-in concepts (ENG-80). Root creation is an unnumbered lifecycle unit;
+  the ordinary builtin bootstrap is root change 1. The root is returned only
+  after bootstrap completes. Its first changing caller commit is 2, and a
+  no-op commit returns the current number without consuming another.
 - **MEM-7.** It can be made from what such journals were given: the records
   and the commit body of each committed change, applied in the order the
   changes were committed. The result is the same database that made them:
   the same handles under the same UUIDs, and the same reading at every
   version. Its built-in concepts come from the records and from nothing
-  else.
+  else: replay does not add another manifest bootstrap. Children inherit the
+  built-ins through their captured ancestry without their own bootstrap;
+  each begins locally at 0 and first changes at 1. No additional baseline
+  compatibility/version marker is introduced.
 - **MEM-8.** Its source of UUIDs is a parameter. With the counting source of
   gyldan-base a test gets the same UUIDs on every run. A storage can be made
   with a chosen source alone, with no journals. What a source must provide
@@ -65,7 +72,13 @@ tested quickly, with no folder, no lock file and no other process.
   lock another storage over the same database holds is refused at once with
   the same named error the shared database gives (`WriterBusy`). A
   transaction on another handle is not refused: several handles of one
-  database can each have one open at once.
+  database can each have one open at once. Creating a child through a parent
+  with an open transaction is refused with `StateError(transaction_open)`
+  before drawing a UUID, opening a journal attempt, invoking a unit factory
+  or changing storage (ENG-85). Successful adoption, the ordered child list
+  and the next-child ordinal publish atomically in the parent's root as an
+  unnumbered lifecycle operation; a physical factory registry is not an
+  independent child-existence authority.
 - **MEM-10.** Reads through a handle fixed at a change may be made from other
   threads while one thread writes, and each sees one state.
 - **MEM-11.** A storage can be closed while its database is still held, and a
@@ -110,7 +123,7 @@ tested quickly, with no folder, no lock file and no other process.
   through every storage over it, reports that UUID as its database
   (CORE-28), and two databases never report the same one.
 
-## Interface (proposed)
+## Interface
 
 Namespace `gyldan::memory`.
 
@@ -125,11 +138,11 @@ template<class Source>
 concept UuidSource = base::UuidSource<Source>;
 using CountingUuidSource = base::CountingUuidSource;
 
-// Gives the journal of each handle that is written (MEM-6): asked once for
-// each, by the handle's UUID.
-template<class Journals>
-concept UnitJournals = requires(Journals& journals, const core::Uuid& handle) {
-    { journals.journal_of(handle) } -> engine::ChangeJournal;
+// Journal collaborators route begin(handle_uuid, attempt_uuid) to each unit.
+using CaptureJournal = engine::CaptureJournal;
+struct CapturedDatabase {
+    core::Uuid database_uuid;
+    std::vector<engine::ChangeRecords> changes;
 };
 
 // A database in process memory. A value: copies name the same database, which
@@ -137,7 +150,8 @@ concept UnitJournals = requires(Journals& journals, const core::Uuid& handle) {
 class Database {
 public:
     static Database create(Options = {});                  // new and empty; throws core::ValueError (MEM-13)
-    core::Uuid uuid() const noexcept;                      // the database's own (MEM-16)
+    explicit Database(core::Uuid logical_uuid, Options = {}); // deterministic fixture/recorded identity
+    core::Uuid uuid() const;                               // the database's own (MEM-16)
 
     // A storage over it. It can be closed and another made (MEM-11), and
     // several can be open at once (MEM-12).
@@ -148,8 +162,11 @@ public:
     std::unique_ptr<core::Storage> open(Uuids) const;
 
     // The same, with a chosen UUID source and journals to write records to.
-    template<base::UuidSource Uuids, UnitJournals Journals>
-    std::unique_ptr<core::Storage> open(Uuids, Journals) const;
+    template<UuidSource Uuids, class Journal>
+    std::unique_ptr<core::Storage> open(Uuids, Journal) const;
+
+    CapturedDatabase capture(const CaptureJournal&) const;
+    static Database replay(const CapturedDatabase&, Options = {});
 };
 
 // A new, empty database and one storage over it, for a caller that needs no
@@ -161,11 +178,11 @@ template<UuidSource Uuids>
 std::unique_ptr<core::Storage> create(Uuids, Options = {});
 
 // The same, with a chosen UUID source and journals to write records to.
-template<base::UuidSource Uuids, UnitJournals Journals>
-std::unique_ptr<core::Storage> create(Uuids, Journals, Options = {});
+template<UuidSource Uuids, class Journal>
+std::unique_ptr<core::Storage> create(Uuids, Journal, Options = {});
 
 // A database made by applying committed changes in order (MEM-7).
-std::unique_ptr<core::Storage> replay(std::span<const engine::ChangeRecords> changes, Options = {});
+std::unique_ptr<core::Storage> replay(const CapturedDatabase&, Options = {});
 
 // A call on a storage in a child of fork raises core::StateError, with the
 // reason that says the storage was made before the fork (MEM-14).
@@ -176,13 +193,18 @@ of one database: every storage over a database keeps a copy of one
 `HeapLock::Name` for each handle. `core::WriterBusy` is raised as gyldan-core
 defines it.
 
-No signature above shows where the value of MEM-14 comes from, or which
-source of UUIDs the forms that take none use. Both wait on open decision 1.
+All sessions install a process guard. The default UUID source uses system
+entropy; deterministic/custom sources remain injectable. CMake selects small
+Windows or POSIX entropy/process adapters without a Files dependency. See
+resolved decision 1 below. Capture carries the database UUID explicitly rather
+than inferring it from the root handle UUID.
 
 ## Tests required
 
-- The conformance suite of gyldan-core, with a database opened again as
-  MEM-11 gives it.
+- The current registered conformance suite of gyldan-core, including
+  `BootstrapNumberingAndIndependentChildChanges`, with a database opened
+  again as MEM-11 gives it. Verify root ready at 1, first changing caller
+  commit 2, no-op number stability, and child local 0/first changing commit 1.
 - MEM-6 and MEM-7 together: the records and commit bodies captured from a
   random run over several handles, with transactions open on two handles at
   once and with merges, replayed into a new database, give a database equal
@@ -192,6 +214,9 @@ source of UUIDs the forms that take none use. Both wait on open decision 1.
   transactions open on two handles at once; a transaction refused with
   `WriterBusy` while another storage over the same database has one open on
   that handle, and accepted once that one has ended.
+  Refuse child creation while the parent has a transaction open, with source,
+  journal and factory spies showing no call. Failed adoption must expose no
+  child and preserve the committed list/next ordinal together.
 - MEM-10: readers on other threads during a long run of commits.
 - MEM-11 and MEM-12: a storage closed and made again reads the same handles,
   children, closed marks, values and history, and each handle goes on from
@@ -241,19 +266,11 @@ Decisions that go with them, to be made then:
 
 ## Open decisions
 
-1. **How it comes by the two things only gyldan-files supplies.** They are
-   the value that tells a child of `fork` from its parent (MEM-14, FILES-53)
-   and a source of new UUIDs taken from the system (BASE-24, FILES-51),
-   which a database made with no source of its own would use for its
-   instances, its handles and itself (MEM-16). This repository uses nothing
-   that reaches a file (MEM-2) and does not use gyldan-files. The options:
-   - both are collaborators that the caller gives, as it gives a source of
-     UUIDs now, and gyldan-python passes those of gyldan-files. A database
-     made with neither is then not guarded against a fork, and has only the
-     counting source, whose UUIDs are the same in every database;
-   - gyldan-memory uses gyldan-files for these two and for nothing else.
-     That changes the repository map, and the test that its build links
-     nothing of gyldan-files;
-   - the two move to a repository that both gyldan-memory and gyldan-files
-     may use. gyldan-base cannot hold them as it stands, since it makes no
-     call to the operating system.
+1. **Resolved: platform-selected services without Files.** Memory supplies
+   small CMake-selected adapters for system entropy and process identity:
+   BCryptGenRandom/GetCurrentProcessId on Windows and getentropy/getpid on
+   POSIX. No file, operating-system lock or thread is created. These satisfy
+   the default UUID and fork-guard needs without importing gyldan-files or
+   moving OS code into Base. UUID/entropy/process collaborators remain
+   replaceable in tests. Every default/source-only public factory installs
+   the process guard; a counting UUID source is never the production default.

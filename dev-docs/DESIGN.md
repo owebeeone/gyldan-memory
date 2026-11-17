@@ -1,10 +1,13 @@
 # gyldan-memory design
 
-Status: 16 November 2026. Design for [REQUIREMENTS.md](REQUIREMENTS.md), not a
-claim of implemented behavior. Public factory spellings below are proposals;
-the required behavior and repository boundaries remain authoritative. The
+Status: 17 November 2026. Design and implemented assembly interfaces for
+[REQUIREMENTS.md](REQUIREMENTS.md). Runtime validation is recorded separately;
+planned checks below are not claims of passed checks. The
 shared [dependency contracts](../../dev-docs/DEPENDENCY_CONTRACTS.md) record
 cross-repository semantics and proposed public seams.
+The accepted [Engine/Memory decisions](../../gyldan-engine/dev-docs/ENGINE_MEMORY_DECISIONS.md)
+include the superseding recorded bootstrap at root change 1; the earlier
+direct, unjournalled change-0 alternative is historical only.
 
 ## Responsibility and boundary
 
@@ -24,25 +27,22 @@ not import internal object-table/radix headers to reconstruct that assembly.
 
 Tests use GoogleTest, gyldan-testing's generic test helpers and core's exported
 conformance suite. Native Python parity tests belong to gyldan-python and do
-not become a memory library dependency. Providers and the Python consumer are
-reference-only for the implementing agent: changes to them need coordination
-with their owners. When implementation is authorized, this member's headers,
-tests, local build metadata and documentation are the permitted edit boundary.
-This pass changes documentation only.
+not become a memory library dependency. Provider and Python-consumer changes
+are coordinated with their owners.
 
 File persistence, cross-process readers/writers, recovery of on-disk state,
-catalog discovery, process-fork hooks, OS entropy implementation and Python
+catalog discovery, process-fork hooks and Python
 binding policy are outside this repository. An ordinary memory database has
 no folder, file descriptor, OS lock, background worker or boot identity.
 
 ## Public factories and consumed contracts
 
-| Boundary | Proposed form and required meaning |
+| Boundary | Implemented form and required meaning |
 | --- | --- |
 | Core client | A factory returns `std::unique_ptr<core::Storage>`; returned handles and cursors use core's abstract API. No segment type escapes through model operations. |
-| Retained owner | An opaque `MemoryDatabase` owner creates fresh core storage sessions for one heap database. Its factory accepts UUID source, process-source collaborator, per-unit journal service and options. `connect()` creates a session; destroying one session does not close model units. Exact source-free overloads remain MEM open decision 1. |
-| Convenience creation | Source-only creation selects engine's `NoJournal`; the journal overload accepts a `UnitJournals` service resolving one journal per handle. Re-export the source concept and `CountingUuidSource` in `gyldan::memory` so callers name no lower layer. There is no counting production default. |
-| Replay | `replay(records, Options)` reconstructs recorded identities without asking a source for them. A writable replay result additionally receives an explicit source for future new identities. The exact read-only/writable overload spelling is a provider handshake. |
+| Retained owner | `memory::Database` is a copyable value retaining one Engine owner. `Database::create(Options)` obtains a system UUID; an explicit logical UUID constructor supports deterministic fixtures. `open()` creates a fresh Core session; destroying one session does not close model units. |
+| Convenience creation | `memory::create(options)`, `create(uuids, options)` and `create(uuids, journal, options)` return a Core session. Source-only creation selects `NoJournal`; the journal's `begin(handle, attempt)` routes each unit. Memory re-exports `UuidSource` and `CountingUuidSource`. The production default is system entropy. |
+| Replay | `CapturedDatabase` carries the database UUID separately from its owned committed changes. `Database::capture(CaptureJournal)` creates it; `Database::replay(capture, options)` reconstructs the owner through Engine. The free `replay(capture, options)` returns its Core session. Historical apply draws no fresh UUID; `open(uuids, journal)` supplies collaborators for future changes. |
 | Engine | Public assembly traits bind heap allocation storage to the engine's copying store; engine supplies its fixed root-slot count, layout version, builtin initialization and core-interface facade templates. |
 | Listing and query results | Engine supplies CORE-122/146 and ENG-69 results: instance and actual-concept UUIDs, captured matching view, explicit class-schema view/stamps and owned finite descriptors. Memory preserves their ownership and passes them through without evaluating or filtering queries itself. |
 | Generations | `HeapSegments`, `SegmentSize`, publication and snapshot bindings provide the heap backend. One shared `HeapLock::Name` per handle names the GEN-83 writer lock for every session. |
@@ -50,14 +50,13 @@ no folder, file descriptor, OS lock, background worker or boot identity.
 
 ### UUID source boundary
 
-The requirements' no-argument `create(Options)` is illustrative, but cannot
-silently select the counting test source or import files to obtain production
-entropy. BASE-24 places the OS implementation in files, while MEM-2 keeps the
-memory target independent of that layer. The design proposes an
-injected source at the production factory boundary. A caller can supply an
-appropriate production source without changing this member's include/link
-dependencies. Memory does not call `random_device`, seed a private PRNG or
-install a global source registry.
+`SystemUuidSource` uses a small platform-selected entropy adapter: Windows
+BCryptGenRandom or POSIX getentropy. It neither opens files nor imports Files.
+`BasicUuidSource<Entropy>` sets the UUID version/variant and permits deterministic
+or failing collaborators in tests. Explicit `UuidSource` injection remains
+available. Memory does not call `random_device`, seed a private PRNG or install
+a global source registry. These adapters resolve MEM open decision 1 without
+changing the production repository dependency graph.
 
 For the native Python factory, the binding owner supplies an adapter over
 Python's standard-library `uuid.uuid4`, as coordinated with gyldan-python.
@@ -91,15 +90,11 @@ no journal, rollback or parent lock release. The parent's open transaction
 continues normally. Core/engine own logical state invalidation; memory owns
 wiring the guard into all its facades.
 
-Memory imports no OS identity implementation and starts no fork hook. A caller
-can provide a suitable process source without adding that provider to memory's
-include/link graph; tests supply a controllable source. On systems with fork,
-a native caller integration fixture must exercise a real child and grandchild;
-other targets use the stand-in allowed by MEM-14. The exact collaborator and
-its installation for the illustrative overloads that accept only UUIDs or no
-source remain MEM open decision 1. No usable unguarded production fallback is
-accepted, and no repository/dependency restructuring is authorized by this
-proposal.
+`SystemProcessProbe` obtains getpid or GetCurrentProcessId through the same
+platform selection. Every public factory installs a `ProcessViewGuard`; there
+is no unguarded production fallback. `CapturedProcess<Probe>` accepts a test
+stand-in. Memory starts no fork hook and imports no Files dependency. Real fork
+tests run on POSIX; Windows uses a controlled token change.
 
 ### Session versus database lifetime
 
@@ -139,18 +134,15 @@ backend to manufacture an apparently healthy session.
 All assembly components are header templates/inline facades, consistent with
 the stated [C++ standards](../../dev-docs/CPP_CODING_STANDARDS.md).
 
-| Proposed header | Responsibility |
+| Header | Responsibility |
 | --- | --- |
-| `memory/options.h` | Delegate accepted/default segment size to generations::SegmentSize and preserve named diagnostics. |
-| `memory/exclusion.h` | Bind generations' HeapLock/name per unit; translate busy and order merge acquisition without another lock primitive. |
-| `memory/database.h` | Opaque owner, unit registry, engine facade construction, session lifetime and creation entry points. |
-| `memory/traits.h` | One binding of engine assembly traits to heap space, source and record sink; no reimplementation of structures. |
-| `memory/records.h` | Optional in-memory recording sink, owning captured sequence and replay orchestration. |
-| `memory/conformance.h` | Test factory/fault hooks over this assembly, with production methods kept free of test-only APIs. |
+| `memory/memory.h` | Database owner, Core sessions, convenience factories, capture/replay envelope and process-guard wiring. |
+| `memory/services.h` | Options, segment validation, UUID/process concepts and heap unit binding. |
+| `memory/service_types.h` | Owned service diagnostics and semantic process token. |
+| `platforms/<platform>/gyldan/memory/platform.h` | Small entropy/process adapters selected by CMake; no C++ preprocessor platform branches. |
 
-An engine-owned public `LayoutConfig` identifies the canonical root schema and
-required root-slot count; the first design uses one engine roots-holder slot.
-Memory passes this configuration to generations. It does not assign meanings
+Engine's `UnitStorage` owns the canonical Base anchor and model-root layout,
+using one roots-holder slot in Generations. Memory does not assign meanings
 to additional root slots or mirror engine root fields in its own struct.
 
 The unit registry is process-private assembly metadata keyed by stable unit
@@ -175,12 +167,20 @@ which children exist; the engine's published state is authoritative.
    the short initialization guard, draw its handle UUID, create heap space
    and the shared HeapLock name, and use engine's root-creation/bootstrap
    path. Core's fixed manifest supplies built-in concepts and definitions;
-   their normal records follow root creation in the root's journal (ENG-80).
+   root creation is an unnumbered lifecycle event, followed by their ordinary
+   model records in the root's bootstrap transaction at change 1 (ENG-80).
 4. Complete recording and publication before returning that root. Prepare all
    registry capacity first; failure leaves no partially exposed root or
    built-ins. Concurrent first requests cannot produce two roots. Once the
    root exists, the same name resolves to it and another name is a key error,
    including from a fresh session over the same owner.
+
+The first ready root reports local change 1. Its first changing caller commit
+is 2; a no-op returns the current number without consuming another. A child
+inherits the built-ins through its captured ancestry and performs no separate
+bootstrap: its local number begins at 0 and its first changing commit is 1.
+Lifecycle operations remain unnumbered. These are Core's settled numbering
+rules, not a choice for each assembly to make.
 
 A factory convenience that explicitly requests a chosen root name may be
 added as an adapter; it does not change the first-request naming contract.
@@ -216,6 +216,14 @@ Once ownership is held, begin captures the latest target generation and the
 complete ancestor `ReadVersion`. An overlay parent may commit while the child
 transaction is open; the transaction continues to use its captured ancestry.
 The engine owns that policy and all read-your-writes behavior.
+
+Creating a child on a parent with an open transaction refuses
+`StateError(transaction_open)` before UUID/source, journal, unit-factory or
+storage effects. Child resources are prepared privately. The parent's
+unnumbered lifecycle publication installs adoption, its ordered child list and
+next-child ordinal atomically. Engine reads that committed parent state to
+enumerate or resolve children; Memory's resource registry and any later native
+Catalog inventory cannot independently expose unadopted orphan units.
 
 Live reads ask the engine to capture one view per operation. A fixed handle
 retains the complete validated ancestry view; history uses the core-defined
@@ -303,11 +311,14 @@ the engine-defined absent journal mark. Absence of a durable sink does not
 change the engine's build/apply/publish order. “Durable” for this collaborator
 means its no-op contract has completed; no crash persistence is promised.
 
-The optional `RecordingJournal` retains owned canonical core records and each
-committed change's complete commit body in memory. A `UnitJournals` service
-is asked once for each handle being written and keeps its sink alive for the
-owner/session contract. Capture starts with root creation and built-in
-creation through the same engine path, not only subsequent user writes.
+The optional `CaptureJournal` retains owned canonical Core records and each
+committed change's complete commit body in memory. Its `begin(handle, attempt)`
+routes by handle UUID; a custom journal can use the same routing boundary.
+Capture starts with root creation and built-in
+creation through the same engine path, not only subsequent user writes. The
+root lifecycle unit is unnumbered; the ordinary bootstrap unit is root change
+1, with the root receipt withheld until completion. The default NoJournal
+still runs that numbered bootstrap while discarding its record stream.
 Each successful mutation immediately adds its owned record to the attempt's
 buffer. Preallocate the committed-sequence installation before the sink
 reports completion; complete it without a later fallible step. A successful
@@ -344,6 +355,10 @@ There is no common file header or directory catalogue in this assembly.
 A truncated/malformed sequence, invalid unit dependency or impossible change
 transition is refused by the core/engine named reason. A resource failure
 destroys the partial replay result. It is not reported as data corruption.
+Replay preserves bootstrap change 1, first changing root caller change 2 and
+each child's independent local 0/first change 1. There is no extra baseline
+compatibility/version marker and no current-manifest repair of missing recorded
+builtin operations.
 
 ### Failed and unknown sink outcomes
 
@@ -411,8 +426,8 @@ All heap allocations and all process-private indexes are destroyed when the
 last database holder is released. Reclamation of individual old generations
 while an owner lives remains outside the first build.
 
-The library needs no platform-selected OS source. It uses portable C++ atomics
-and the providers' checked platform assumptions, and its tests still run on
+The two small entropy/process adapters are selected by CMake. The model uses
+portable C++ and the providers' checked platform assumptions; its tests run on
 macOS, Linux and Windows. A syntax-aware source audit checks every new header
 and test for braced control flow and prohibited preprocessor conditionals,
 including future inactive platform files. A passing host test is not a claim
@@ -428,13 +443,13 @@ and object-layer tests over this factory.
 
 | Requirement | Design coverage | Acceptance check |
 | --- | --- | --- |
-| MEM-1 | Core facade; owner/session assembly; query adaptation | Run core conformance, including required listing/query results with complete metadata, distinct matching/schema views, values/history, both child modes, merges, closed units and named errors. |
+| MEM-1 | Core facade; owner/session assembly; query adaptation | Run the current registered Core conformance suite, including BootstrapNumberingAndIndependentChildChanges, required listing/query results with complete metadata, distinct matching/schema views, values/history, both child modes, merges, closed units and named errors. |
 | MEM-2 | Responsibility; initialization; no-op sink | Audit public include/target graph and linked symbols for files/catalog/journal/mapped; instrument creation for no file opens, OS-lock acquisition or thread starts. |
 | MEM-3 | Traits and root contract | Instantiate the same engine source and public root layout used by shared; reject duplicate model-operation implementations in memory. |
 | MEM-4 | Creation/bootstrap | Count allocations and initialized bytes for an empty fixture; repeat create/destroy in the test harness and record fixture cost independently of model workload. |
 | MEM-5 | Owner and session lifetimes | Retain owner while closing sessions, then release all owner/session/view references and verify segment/registry/source/sink destruction; no global cache retains the database. Explicit close invalidation remains separate from ownership pins. |
-| MEM-6 | NoJournal and per-unit recording | Default creates no capture; source-only factory needs no journals; capture starts with root and built-ins, preserves complete commit bodies and resolves each unit's sink once. Fail candidate allocation without visible commit. |
-| MEM-7 | Replay through engine | Capture random multi-handle runs with concurrent handle transactions and merges; replay ordered records plus commit bodies and compare the same handle UUIDs and reads at every Version. Verify built-ins derive only from records; optional byte checks use identical layout/mark inputs. |
+| MEM-6 | NoJournal and per-unit recording | Default creates no capture but still performs root bootstrap change 1. Capture starts with unnumbered root creation and ordinary builtin bootstrap records at 1, preserves complete commit bodies and resolves each unit's sink once. Expose the ready root only after bootstrap completion; fail candidate allocation without exposing a partial root. |
+| MEM-7 | Replay through engine | Capture random multi-handle runs with concurrent handle transactions and merges; replay ordered records plus commit bodies and compare the same handle UUIDs and reads at every Version. Verify built-ins derive only from the captured bootstrap at root change 1, with no second manifest initialization; preserve root caller change 2 and child local 0/first 1. Optional byte checks use identical layout/mark inputs. |
 | MEM-8 | Source boundary and local aliases | A client names only memory's UuidSource/counting aliases; source-only creation works; counting traces repeat, each handle draw occurs in memory and is passed to engine, and replay draws no replacement model UUIDs. |
 | MEM-9 | HeapLock name per handle | Same-storage duplicate transaction is a state error; another storage gets WriterBusy on that handle. Two handles can transact simultaneously in one or several storages; merge/failure cleanup releases acquired names. |
 | MEM-10 | Pinned complete views | Concurrent writer/readers retain old fixed views and observe whole newer views; parent/child concurrent publication cannot produce a mixed ancestry cut; no reader acquires writer token or writes shared read metadata. |
@@ -456,8 +471,9 @@ round trips:
   Reject an allocation beyond the configured GEN-37 maximum with `too_large`;
   instrument the provider to verify its mark, extents, roots and segment
   inventory are unchanged. No file capability is introduced by this test.
-  Verify the settled publication-time sealing rules in checked and unchecked
-  store configurations; no unresolved-sealing waiver is needed.
+  Verify ordinary publication and callback ordering in checked and unchecked
+  heap configurations. Native seal/protection and crash-durability validation
+  remain Shared/provider work and are not Memory completion gates.
 - Use a fault journal that has known-failed, known-completed and unknown
   outcomes. Commit I/O/unknown outcomes retain all base-plus-pending reads,
   including unread properties/schema after later allocation. The old session
@@ -494,14 +510,18 @@ round trips:
    guards. Verify contention, abandoned transaction cleanup and fork discard.
 3. Instantiate engine's core facades and first-request root/bootstrap path,
    with generations-owned segment-size validation and owned query metadata
-   carrying separate matching/class-schema views. Run core conformance
+   carrying separate matching/class-schema views. Verify the numbered root
+   bootstrap at 1 before returning the ready root, first changing caller 2,
+   and child local 0/first change 1. Run the current registered Core conformance suite
    immediately; fix adaptation errors here and report provider defects to
    their owners instead of copying model code into memory.
 4. Add in-memory capture and replay, including lifecycle ordering, deterministic
    bytes, immediate record delivery, no-op rollback and failure/unknown-outcome fixtures.
-5. Run publication-time sealing, configured allocation-boundary and concurrent pinned-view
-   tests, retained stale reads, outcome lookup, independent-owner identity,
-   allocation/resource checks and the three-platform suite.
+5. Run normal heap publication/callback ordering, configured allocation-boundary
+   and concurrent pinned-view tests, retained stale reads, outcome lookup,
+   independent-owner identity, allocation/resource checks and the GCI platform
+   matrix. Native seal/protection, power-loss recovery and multiprocess durable
+   publication qualification remain later Shared/provider gates.
 6. Demonstrate the public factory and owner token with the Python binding's
    production UUID/process adapters, close/reopen behavior and cold query-result
    materialization through the canonical ObjectHandle. Keep this test in the
@@ -541,14 +561,14 @@ alpha. Indexing is a near-term post-alpha priority expected for product release,
 not a newly approved hard release gate. Any future index remains engine-owned
 and preserves these query/result semantics in the unchanged memory assembly.
 
-Remaining bounded handshakes are owner/factory/source spellings, engine
-layout/absent-mark APIs and the Python source/session adapter. Distinguish these
-from requirement decisions and findings:
+The native Python source/session adapter remains consumer-owned. The C++
+owner/factory, absent-mark and platform-service interfaces are implemented as
+described above. Distinguish these from validation evidence:
 
 | Finding | Evidence, impact and disposition |
 | --- | --- |
-| Source and fork guard installation | MEM open decision 1 leaves the production/default UUID and process-source route unresolved under MEM-2/14. Injection is a file-free design proposal, with private stand-ins enabling independent work. Exact source-only/default overload behavior must be agreed before full production-factory/fork conformance; no external dependency change is authorized. |
-| Runtime UUID versus repeatable sources | MEM-16 requires distinct database UUIDs, while BASE-23 makes fresh counting sources repeat and CORE-28 distinguishes runtime instances from matching logical UUIDs. A fresh owner token gives correct membership, but the public UUID representation and allocation/collision policy need core/memory agreement. Add simultaneous independently seeded/replayed owner tests; this gates that identity edge, not the engine or heap implementation. |
+| Source and fork guard installation | Resolved by the small CMake-selected OS adapters, without Files, OS locks, file opens or background threads. Explicit UUID injection and fake process/entropy collaborators remain available; all factories install a process guard. |
+| Runtime UUID versus repeatable sources | Default creation uses system entropy. Explicit deterministic sources and replay preserve chosen logical UUIDs; a caller supplying repeatable identities is responsible for their scope. Core runtime DatabaseIdentity distinguishes independent owners even when their logical UUIDs coincide; handles from those owners cannot be mixed. No process-global collision registry is introduced. |
 
 These findings do not authorize dependency, infrastructure or requirement
 changes. Plain-store support and filesystem persistence remain deferred.
