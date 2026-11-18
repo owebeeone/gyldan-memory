@@ -224,10 +224,9 @@ than inferring it from the root handle UUID.
   other commits; a database is gone when its last holder lets go (MEM-5).
 - MEM-13: a segment size that is not allowed refused by name, and the
   default when none is given.
-- MEM-14: in a child of `fork`, every call on a storage made before the fork
-  is refused by name, and letting go of it calls no journal it was given;
-  the parent then commits the transaction it had open at the fork. Where the
-  system has no `fork`, the same with a stand-in for the value.
+- MEM-14 (POSIX): in a child of `fork`, every call on a storage made before
+  the fork is refused by name, and letting go of it calls no journal it was
+  given. The parent then commits the transaction it had open at the fork.
 - MEM-15 and MEM-16: two databases in one process, each written and read
   with no effect on the other, each with its own UUID, the same through two
   storages over it.

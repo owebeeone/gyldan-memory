@@ -93,8 +93,8 @@ wiring the guard into all its facades.
 `SystemProcessProbe` obtains getpid or GetCurrentProcessId through the same
 platform selection. Every public factory installs a `ProcessViewGuard`; there
 is no unguarded production fallback. `CapturedProcess<Probe>` accepts a test
-stand-in. Memory starts no fork hook and imports no Files dependency. Real fork
-tests run on POSIX; Windows uses a controlled token change.
+stand-in for unit tests of the guard. Memory starts no fork hook and imports no
+Files dependency. Session fork coverage uses a real `fork` on POSIX.
 
 ### Session versus database lifetime
 
@@ -456,7 +456,7 @@ and object-layer tests over this factory.
 | MEM-11 | Retained owner/fresh sessions | Close with an active transaction, reopen through retained owner, verify rollback/lock release and identical committed handles, children, closed marks, values, history and next local changes. |
 | MEM-12 | Shared owner across storages | Open multiple sessions concurrently and observe each other's committed state while fixed views stay pinned. |
 | MEM-13 | Generations SegmentSize and GEN-37 allocation fit | Omitted size equals provider default; disallowed size yields ValueError naming allowed sizes, no memory-specific cap. Force rollover with individually valid values and a large supported value; a too-large allocation leaves mark/extents/roots/segments unchanged and creates no extra segment. |
-| MEM-14 | Process guard and child discard | Real fork where supported and stand-in elsewhere: every inherited operation refuses; child destruction emits no journal record/rollback and affects no parent lock; parent commits its pre-fork transaction. |
+| MEM-14 | Process guard and child discard | Real POSIX fork. Every inherited operation refuses. Child destruction emits no journal record or rollback and leaves parent locks intact. The parent commits its pre-fork transaction. |
 | MEM-15 | Independent owners | Several memory owners and integration with shared databases have isolated handles/locks/segments; memory's own target still links no file components. |
 | MEM-16 | Lifetime-stable database membership | All sessions/handles over one owner report its UUID; simultaneous independent owners report distinct identities, including deterministic sources and replay fixtures. Resolve the source/collision handshake before claiming this case. |
 
