@@ -1,3 +1,4 @@
+gyldan_test_default_check()
 add_executable(gyldan_memory_services_test services_test.cpp)
 target_link_libraries(gyldan_memory_services_test PRIVATE gyldan::memory)
 if(MSVC)

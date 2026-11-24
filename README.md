@@ -35,6 +35,10 @@ cmake --build --preset debug --parallel 2
 ctest --preset debug
 ```
 
+The `release-unchecked` preset runs the same tests with the test-only
+`GYLDAN_TEST_UNCHECKED` option, which selects unchecked default storage
+policies for faster routine runs; see the gyldan-store README.
+
 Presets run the Engine suites, Core provider conformance, Memory tests, source
 rules, independent header compilation and package-consumer checks. `release`
 and non-Windows `sanitize` presets are also provided. GCI runs the same source
