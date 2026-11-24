@@ -432,6 +432,48 @@ void free_factories_preserve_the_selected_logical_uuid_and_capture_source() {
                 after.find_concept("concept") == core::builtins::concept_id,
             "free replay factory lost its owner or actual bootstrap records");
 }
+
+void detached_migration_assessment_preserves_model_and_capture_journal() {
+    memory::Database database(facade_database_uuid, options());
+    memory::CaptureJournal journal;
+    auto storage = database.open(CountedSource{}, journal);
+    auto root = storage->get_handle("main");
+    const auto model = populate(root);
+    auto cow = root.create_handle(core::HandleMode::cow);
+    const auto root_version = root.version();
+    const auto cow_version = cow.version();
+    const auto journal_size = journal.snapshot().size();
+
+    core::ConceptDescriptor target{
+        model.concept_id, "Document", {}, root.all_property_definitions(model.concept_id)};
+    target.properties.push_back({Uuid::parse("cccccccc-cccc-4ccc-8ccc-cccccccccccc"), "mode",
+                                 core::PropertyType::string, core::Required::required,
+                                 Value::string("batch"), std::nullopt});
+    const core::MigrationProposal proposal{model.concept_id,
+                                           "default_document_mode",
+                                           {target},
+                                           std::nullopt,
+                                           {},
+                                           {},
+                                           {},
+                                           core::ValidatorRetention::retain_existing};
+    const auto prepared = root.prepare_schema_change(proposal);
+    bool saw_record = false;
+    const auto result = root.check_migrations(prepared, [&](const auto &row) {
+        require(root.in_transaction() == core::InTransaction::none,
+                "detached assessment started a Memory writer");
+        if (row.record == model.instance) {
+            saw_record = true;
+        }
+        return true;
+    });
+    require(result.complete() && result.eligible() && result.blocking_count() == 0 && saw_record,
+            "Memory default-only assessment did not pass");
+    require(root.version() == root_version && cow.version() == cow_version &&
+                journal.snapshot().size() == journal_size &&
+                !root.try_get(model.instance, "mode") && !cow.try_get(model.instance, "mode"),
+            "Memory preflight changed committed values, ancestry or journal");
+}
 } // namespace
 
 int main() {
@@ -440,6 +482,7 @@ int main() {
         retained_results_are_guarded_after_session_close_and_do_not_keep_a_writer_open();
         journal_refusal_is_noncommitted_and_retry_uses_a_fresh_attempt_without_a_number_hole();
         free_factories_preserve_the_selected_logical_uuid_and_capture_source();
+        detached_migration_assessment_preserves_model_and_capture_journal();
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         return 1;
