@@ -1,4 +1,7 @@
 #include <exception>
+#include <fstream>
+#include <sstream>
+#include <map>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -278,6 +281,239 @@ void public_capture_replay_preserves_layered_views_and_allows_explicit_writable_
             "extended capture could not replay its writable continuation");
 }
 
+std::vector<std::string> split(const std::string &text, char separator) {
+    std::vector<std::string> fields;
+    std::istringstream input(text);
+    for (std::string field; std::getline(input, field, separator);) {
+        fields.push_back(std::move(field));
+    }
+    return fields;
+}
+
+void repeated_diamonds_bound_native_capture_reads_and_history() {
+    using namespace engine::capture;
+    using View = engine::ModelView<memory::HeapUnitFactory::Storage>;
+    for (const auto pairs : {1U, 8U, 30U}) {
+        memory::CountingUuidSource names;
+        std::map<Uuid, std::vector<core::ParentLink>> definitions;
+        std::vector<Uuid> parents;
+        const auto add = [&] {
+            const auto id = names.next();
+            auto &links = definitions[id];
+            for (const auto parent : parents) {
+                links.push_back({parent, core::HandleMode::overlay,
+                                 core::Version::compose({parent, core::ChangeNumber::first()})});
+            }
+            return id;
+        };
+        parents = {add()};
+        for (unsigned i = 0; i < pairs; ++i) {
+            parents = {add(), add()};
+        }
+        const auto receiver = add();
+        TraversalWork work;
+        std::set<Uuid> seen;
+        const auto graph = live_graph(
+            receiver,
+            [&](Uuid id) -> LivePublication {
+                return {core::ChangeNumber::first(), definitions.at(id)};
+            },
+            seen, &work);
+        const auto nodes = 2 * pairs + 2;
+        require(graph.graph().nodes.size() == nodes && work.nodes == nodes &&
+                    work.links == 4 * pairs,
+                "diamond capture expanded a repeated subview or edge");
+        std::vector<View::Layer> layers;
+        memory::HeapUnitFactory factory(options());
+        for (const auto index : precedence(graph)) {
+            const auto point = graph.layer(index);
+            layers.push_back({point.handle,
+                              point.change,
+                              factory.make(point.handle).latest(),
+                              {},
+                              Subview(graph, index)});
+        }
+        View view(std::move(layers), core::DatabaseIdentity::create());
+        require(!view.resolve_slot(names.next(), "absent", Key::none(), false, &work).value &&
+                    work.local_slots == nodes,
+                "diamond lookup rescanned an eligible local publication");
+        std::set<Uuid> admitted;
+        const auto ranks = temporal_ranks(
+            graph,
+            [&](const LayerChange &event) {
+                require(admitted.insert(event.handle).second, "repeated source admission");
+                return Frontier{};
+            },
+            &work);
+        require(ranks.size() == nodes && work.admissions == nodes,
+                "diamond history expanded duplicate paths");
+    }
+}
+
+void secondary_and_transitive_schema_receivers_refuse_conflicting_publications() {
+    for (const bool transitive : {false, true}) {
+        memory::Database database(facade_database_uuid, options());
+        memory::CaptureJournal journal;
+        auto storage = database.open(CountedSource{}, journal);
+        auto root = storage->get_handle("main");
+        root.start_transaction();
+        const auto subject = root.create_instance(core::builtins::concept_id, "Meter");
+        root.commit();
+        auto owner = root.create_handle(core::HandleMode::overlay);
+        auto publisher = root.create_handle(core::HandleMode::overlay);
+        auto middle = owner.create_handle(
+            {{owner, core::HandleMode::overlay}, {publisher, core::HandleMode::overlay}});
+        auto receiver = transitive ? middle.create_handle(core::HandleMode::overlay) : middle;
+        const auto define = [&](core::Handle &unit, std::string type) {
+            return unit.create_property_definition(
+                subject, "sample",
+                {{"property_type", Key::none(), Value::string(std::move(type))},
+                 {"required", Key::none(), Value::boolean(false)}});
+        };
+        receiver.start_transaction();
+        const auto winning = define(receiver, "string");
+        receiver.commit();
+        const auto old_receiver = receiver.version();
+        const auto old_publisher = publisher.version();
+        const auto old_journal = database.capture(journal).changes.size();
+        publisher.start_transaction();
+        const auto proposed = define(publisher, "number");
+        try {
+            publisher.commit();
+            throw std::runtime_error(
+                "secondary live receiver accepted a conflicting ordinary edit");
+        } catch (const core::ValueError &error) {
+            const std::string message = error.what();
+            require(error.reason() == core::ValueFault::migration_conflict &&
+                        message.find(receiver.uuid().text()) != std::string::npos &&
+                        message.find(publisher.uuid().text()) != std::string::npos &&
+                        message.find(winning.text()) != std::string::npos &&
+                        message.find(proposed.text()) != std::string::npos,
+                    "structural refusal omitted affected receiver or binding identities");
+        }
+        require(old_receiver == receiver.version() &&
+                    old_publisher == publisher.fixed().version() &&
+                    old_journal == database.capture(journal).changes.size(),
+                "refused secondary schema publication advanced committed state");
+    }
+}
+
+void mixed_parent_corpus() {
+    std::ifstream input(GYLDAN_MIXED_FIXTURE);
+    require(input.good(), "missing Core mixed-parent fixture");
+    std::optional<memory::Database> database;
+    std::unique_ptr<core::Storage> storage;
+    std::map<std::string, core::Handle> handles;
+    std::map<std::string, LayerChange> events;
+    memory::CaptureJournal journal;
+    Uuid instance;
+    std::string test_case;
+    for (std::string line; std::getline(input, line);) {
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        if (line.empty() || line.front() == '#') {
+            continue;
+        }
+        const auto row = split(line, '\t');
+        try {
+            if (row[0] == "case") {
+                test_case = row[1];
+                handles.clear();
+                events.clear();
+                storage.reset();
+                database.emplace(facade_database_uuid, options());
+                journal = memory::CaptureJournal();
+                storage = database->open(CountedSource{}, journal);
+                auto root = storage->get_handle("main");
+                root.start_transaction();
+                const auto kind = root.create_instance(core::builtins::concept_id, "Item");
+                const auto entries =
+                    root.create_instance(core::builtins::property_id, "entries",
+                                         {{"property_type", Key::none(), Value::string("number")},
+                                          {"required", Key::none(), Value::boolean(false)}});
+                root.set(kind, "properties", Key::text("entries"), Value::reference(entries));
+                instance = root.create_instance(kind, "");
+                root.commit();
+                handles.emplace("R", root);
+            } else if (row[0] == "birth") {
+                std::vector<std::pair<core::Handle, core::HandleMode>> links;
+                for (const auto &link : split(row[2], ',')) {
+                    const auto fields = split(link, ':');
+                    links.emplace_back(handles.at(fields.at(0)), fields.at(1) == "cow"
+                                                                     ? core::HandleMode::cow
+                                                                     : core::HandleMode::overlay);
+                }
+                auto born = links.front().first.create_handle(links);
+                handles.emplace(row[1], born);
+            } else if (row[0] == "write") {
+                auto &unit = handles.at(row[2]);
+                unit.start_transaction();
+                for (const auto &assign : split(row[3], ',')) {
+                    const auto fields = split(assign, '=');
+                    const auto key = Key::text(fields.at(0));
+                    if (fields.at(1) == "~") {
+                        unit.remove(instance, "entries", key);
+                    } else {
+                        unit.set(
+                            instance, "entries", key,
+                            Value::integer(core::NumericCodec::integer(std::stoll(fields[1]))));
+                    }
+                }
+                events.emplace(row[1], LayerChange{unit.uuid(), unit.commit()});
+            } else if (row[0] == "merge") {
+                auto &source = handles.at(row[2]);
+                auto &destination = handles.at(row[3]);
+                const auto change =
+                    source.merge_to_parent({{instance, "entries", Key::text(row[4])}}, destination);
+                events.emplace(row[1], LayerChange{destination.uuid(), change});
+            } else if (row[0] == "pin") {
+                handles.emplace(row[1], handles.at(row[2]).fixed());
+            } else {
+                const auto &handle = handles.at(row[1]);
+                const auto key = Key::text(row[2]);
+                const auto check = [&](const core::Handle &unit) {
+                    if (row[0] == "read") {
+                        const auto expected =
+                            row[3] == "~" ? std::nullopt
+                                          : std::optional(Value::integer(
+                                                core::NumericCodec::integer(std::stoll(row[3]))));
+                        require(unit.try_get(instance, "entries", key) == expected, "point read");
+                        const auto keys = unit.keys(instance, "entries");
+                        require((std::ranges::find(keys, key) != keys.end()) ==
+                                    expected.has_value(),
+                                "key enumeration");
+                    } else {
+                        require(row[0] == "history", "unknown fixture instruction");
+                        auto history = unit.property_history({instance, "entries", key});
+                        auto actual = history_sources(history);
+                        std::ranges::reverse(actual);
+                        std::vector<LayerChange> expected;
+                        for (const auto &label : split(row[3], ',')) {
+                            expected.push_back(events.at(label));
+                        }
+                        require(actual == expected, "effective property history");
+                    }
+                };
+                check(handle);
+                const auto rebuilt =
+                    memory::Database::replay(database->capture(journal), options());
+                auto read = rebuilt.open();
+                std::vector<core::Handle> units{read->get_handle("main")};
+                for (std::size_t i = 0; i < units.size(); ++i) {
+                    auto children = units[i].children();
+                    units.insert(units.end(), children.begin(), children.end());
+                }
+                const auto found = std::ranges::find(units, handle.uuid(), &core::Handle::uuid);
+                require(found != units.end(), "replayed owner registry");
+                check(found->at(handle.version()));
+            }
+        } catch (const std::exception &error) {
+            throw std::runtime_error(test_case + " " + line + ": " + error.what());
+        }
+    }
+}
+
 void retained_results_are_guarded_after_session_close_and_do_not_keep_a_writer_open() {
     memory::Database database(facade_database_uuid, options());
     CountedSource source;
@@ -478,6 +714,9 @@ void detached_migration_assessment_preserves_model_and_capture_journal() {
 
 int main() {
     try {
+        repeated_diamonds_bound_native_capture_reads_and_history();
+        secondary_and_transitive_schema_receivers_refuse_conflicting_publications();
+        mixed_parent_corpus();
         public_capture_replay_preserves_layered_views_and_allows_explicit_writable_continuation();
         retained_results_are_guarded_after_session_close_and_do_not_keep_a_writer_open();
         journal_refusal_is_noncommitted_and_retry_uses_a_fresh_attempt_without_a_number_hole();

@@ -19,6 +19,8 @@ add_test(NAME memory.services COMMAND gyldan_memory_services_test)
 set_tests_properties(memory.services PROPERTIES TIMEOUT 180)
 add_executable(gyldan_memory_database_test database_test.cpp)
 target_link_libraries(gyldan_memory_database_test PRIVATE gyldan::memory)
+target_compile_definitions(gyldan_memory_database_test PRIVATE
+    GYLDAN_MIXED_FIXTURE="${GYLDAN_DEPENDENCY_ROOT}/gyldan-core/fixtures/mixed-parent-semantics.v1.tsv")
 if(MSVC)
     target_compile_options(gyldan_memory_database_test PRIVATE /W4 /WX /permissive- /Zc:__cplusplus /bigobj)
 else()
