@@ -338,14 +338,20 @@ void repeated_diamonds_bound_native_capture_reads_and_history() {
                     work.local_slots == nodes,
                 "diamond lookup rescanned an eligible local publication");
         std::set<Uuid> admitted;
-        const auto ranks = temporal_ranks(
+        const auto steps = temporal_steps(
             graph,
             [&](const LayerChange &event) {
                 require(admitted.insert(event.handle).second, "repeated source admission");
                 return Frontier{};
             },
+            [&](const LayerChange &event) {
+                const auto index = std::ranges::find_if(graph.graph().nodes, [&](const auto &item) {
+                    return core::RecordFields::uuid(item.handle) == event.handle;
+                }) - graph.graph().nodes.begin();
+                return at_change(graph.subview(static_cast<std::size_t>(index)), event.change);
+            },
             &work);
-        require(ranks.size() == nodes && work.admissions == nodes,
+        require(steps.size() == nodes && work.admissions == nodes,
                 "diamond history expanded duplicate paths");
     }
 }
